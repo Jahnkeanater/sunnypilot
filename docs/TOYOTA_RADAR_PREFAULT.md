@@ -29,6 +29,16 @@ were happening before the update but were ignored and the radar points kept bein
 Decoding `0x123` from older drives confirms it: a drive on 2026.002 had a 2.5 s pre-fault that was never shown to the
 driver.
 
+![Signal path: a microwave source disturbs the radar, which sets RADAR_PRE_FAULT=3 in STATUS_MSG 0x123; stock sunnypilot disengages, this fork falls back to the camera](assets/toyota_radar_prefault/signal_path.svg)
+
+### What one episode looks like
+
+Here's a real pre-fault from the logs, replayed through the stock 2026.003 radar interface and through this fork's.
+The radar keeps sending a few points while it's flagged, but stock code treats the whole radar as unavailable and
+disengages. This fork drops the points, so `radard` follows the camera's lead until the flag clears.
+
+![Timeline of a 7.6 s pre-fault at 66-71 mph: RADAR_PRE_FAULT goes to 3; stock raises an error and disengages, this fork uses no radar points and stays engaged](assets/toyota_radar_prefault/episode_timeline.svg)
+
 ## How often, and where
 
 From one car's stored drives (33 drives, 10.8 h; full logs decoded):
@@ -37,8 +47,14 @@ From one car's stored drives (33 drives, 10.8 h; full logs decoded):
 - **All of them on one stretch of rural highway**, and none in several hours of driving elsewhere.
 - **Location matters:** the worst spot faulted on **8 of 13 passes**, in both directions, and a few others repeated.
   But most places faulted only once out of 13–14 passes.
-- **Conditions matter too:** the rate varied a lot by day, from 0 to 200 seconds of fault per hour of driving
+- **Conditions matter too:** the rate varied a lot by day, from about 2 to 200 seconds of fault per hour of driving
   on the same road.
+
+![Share of passes with a pre-fault per place: spot A 8 of 13, spots B and C 3 of 14, the rest 1 to 2 of 13-14](assets/toyota_radar_prefault/spot_repeat_rate.svg)
+
+![Seconds of pre-fault per hour by speed: none below 30 mph, highest at 50-59 and 70-79 mph](assets/toyota_radar_prefault/fault_by_speed.svg)
+
+![Seconds of pre-fault per hour on the affected highway by day, from 2 to 200](assets/toyota_radar_prefault/fault_by_day.svg)
 
 ### Is it radio interference from towers?
 
@@ -51,6 +67,8 @@ along the route), using the FCC Antenna Structure Registration list (constructed
 | Cell carrier sites | 25% | 20% | 1.3× |
 | Broadcast (TV/radio) | 0% | 0% | – |
 
+![Share of time within 1.5 km of towers: non-carrier 56% of fault seconds vs 19% of driving, cell 25% vs 20%, broadcast 0](assets/toyota_radar_prefault/tower_comparison.svg)
+
 The strongest single association was a **300-ft guyed tower owned by a regional wireless provider**, next to the
 spot that faulted on 8 of 13 passes. Ordinary cell coverage and broadcast transmitters don't line up with the faults.
 
@@ -59,6 +77,34 @@ spots. One plausible mechanism is point-to-point microwave on non-carrier towers
 "E-band", right next to the radar's 76–77 GHz band. Road features at those spots (overpasses, sign gantries) and
 weather (slush, salt spray on the emblem) can't be ruled out from logs alone. If you see this, note whether your
 dashboard also shows a Toyota message such as "Pre-Collision System Unavailable".
+
+### A radar speed sign at one of the spots, and what that means for police radar
+
+The driver confirmed that **one of the fault spots on the map is at a radar speed
+sign** (a speed limit sign with a radar that measures passing cars). That's a second, independent kind of microwave source at a fault location,
+and it points the same way as the tower result: something transmitting near the road, not the road itself.
+
+If speed signs can trigger it, **police speed radar probably can too.** Both use the same bands: K band (24.05–24.25 GHz)
+for most speed signs and older police units, and Ka band (33.4–36.0 GHz) for most current police radar. A police
+car running radar is a stronger and closer transmitter than most signs, and it moves, which would also fit faults
+that show up at a spot on some days and not others.
+
+![Frequency bands: speed signs and police K at 24 GHz, police Ka at 33-36 GHz, E-band links at 71-76 GHz, Toyota radar at 76-77 GHz](assets/toyota_radar_prefault/spectrum.svg)
+
+How much weight to give this:
+
+- **The bands don't overlap.** K and Ka are far below the radar's 76–77 GHz, so the radar shouldn't "see" them
+  directly. The plausible paths are a strong nearby transmitter overloading the radar's receiver, or harmonics
+  (the 3rd harmonic of K band lands near 72.5 GHz). The radar's self-test may read either as noise or blockage and
+  raise `RADAR_PRE_FAULT`. None of this has been measured.
+- **One sign at one spot is one data point.** Other repeat spots have no known transmitter, and the tower link
+  above is still the stronger statistical signal.
+- **A way to test it:** pass a known speed sign (or a radar gun, held by a passenger, aimed at the front of the car
+  while stopped) with the car on and look for `RADAR_PRE_FAULT` in `0x123`. Toyota's own "Pre-Collision System
+  Unavailable" message on the dash at the same moment would also be telling.
+
+This would affect any TSS-P car, not just ones running openpilot: openpilot only made the radar's existing warning
+visible.
 
 ### Reproducing the analysis
 
