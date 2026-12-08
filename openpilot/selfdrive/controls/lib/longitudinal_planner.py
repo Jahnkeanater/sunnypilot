@@ -24,7 +24,7 @@ A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 # Local change (hold set speed on the highway), see LongitudinalPlanner.hold_speed_use_e2e()
-HOLD_SPEED_MIN_MPH = 35.0   # below this the model's acceleration always counts (city driving)
+HOLD_SPEED_MIN_MPH = 40.0   # below this the model's acceleration always counts (city driving)
 E2E_BRAKE_ENTER = -0.30     # m/s^2: the model is slowing for something
 E2E_BRAKE_EXIT = -0.05      # m/s^2: the model has stopped slowing
 
