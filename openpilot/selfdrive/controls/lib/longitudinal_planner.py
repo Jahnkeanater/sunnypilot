@@ -23,6 +23,11 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
+# Local change (hold set speed on the highway), see LongitudinalPlanner.hold_speed_use_e2e()
+HOLD_SPEED_MIN_MPH = 25.0   # below this the model's acceleration always counts (city driving)
+E2E_BRAKE_ENTER = -0.30     # m/s^2: the model is slowing for something
+E2E_BRAKE_EXIT = -0.05      # m/s^2: the model has stopped slowing
+
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
   target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
@@ -121,14 +126,28 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    # Local change (hold set speed on the highway): the model's acceleration only competes when it is actually
+    # slowing for something. See hold_speed_use_e2e().
+    md_action = sm['modelV2'].action
+    if self.hold_speed_use_e2e(v_ego, md_action.desiredAcceleration, md_action.shouldStop):
+      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+  def hold_speed_use_e2e(self, v_ego, model_accel, model_should_stop):
+    """Local change: the driving model otherwise caps highway speed below the set speed even with nothing ahead.
+    Above HOLD_SPEED_MIN_MPH its acceleration only counts while it signals a stop or brakes harder than
+    E2E_BRAKE_ENTER (kept until it eases past E2E_BRAKE_EXIT); stops, lights and city driving are unchanged."""
+    if model_should_stop or model_accel < E2E_BRAKE_ENTER:
+      self._e2e_braking = True
+    elif model_accel > E2E_BRAKE_EXIT:
+      self._e2e_braking = False
+    return v_ego * 2.23694 < HOLD_SPEED_MIN_MPH or model_should_stop or getattr(self, "_e2e_braking", False)
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
