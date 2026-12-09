@@ -23,16 +23,16 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
-# Local change (hold set speed on the highway, v2), see LongitudinalPlanner.hold_speed_use_e2e()
-HOLD_SPEED_ENTER_MPH = 42.0  # above this: highway mode (the model only counts while slowing, stopping or in a curve)
-HOLD_SPEED_EXIT_MPH = 38.0   # below this: stock behavior again (the model always counts)
+# Local change (hold set speed on the highway, v3), see LongitudinalPlanner.hold_speed_weight()
+BLEND_START_MPH = 35.0       # below this the model sets the speed (stock behavior)...
+BLEND_END_MPH = 45.0         # ...and from here up cruise holds the set speed; in between the two are blended
 E2E_BRAKE_ENTER = -0.30      # m/s^2: the model is slowing for something...
 E2E_BRAKE_EXIT = -0.05       # m/s^2: ...until it eases past this
-E2E_RELEASE_S = 2.5          # s the model keeps control after it stops slowing or the curve ends
+E2E_RELEASE_S = 2.5          # s to hand back to cruise after the model stops slowing or a curve ends
 CURVE_LAT_ACCEL = 1.0        # m/s^2 lateral accel predicted within CURVE_LOOKAHEAD_S: in a curve
 CURVE_LOOKAHEAD_S = 4.0
 HW_GAP_MPH = [1., 5., 10., 20.]      # mph below the set speed...
-HW_ACCEL_MAX = [0.2, 0.5, 0.8, 1.1]  # ...and the most cruise may accelerate for it in highway mode (m/s^2)
+HW_ACCEL_MAX = [0.2, 0.5, 0.8, 1.1]  # ...and the most cruise may accelerate for it above BLEND_START_MPH (m/s^2)
 CURVE_ACCEL_MAX = 0.2        # m/s^2: the most cruise may accelerate in a curve
 SMOOTH_HANDOVER_MPH = 30.0   # above this, cruise takes over from the current accel (jerk-limited), not a jump
 
@@ -60,8 +60,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = init_a
     self.output_a_target = init_a
     self.output_should_stop = False
-    self._highway = False  # local change: see hold_speed_use_e2e()
-    self._e2e_hold = 0.0
+    self._e2e_braking = False  # local change: see hold_speed_weight()
+    self._release = 1.0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -131,12 +131,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt)
-    # Local change (hold set speed, v2): decide whether the model counts, and in highway mode cap how hard cruise
-    # accelerates by how far below the set speed we are (and to almost nothing in a curve).
+    # Local change (hold set speed, v3): how much the model's speed choice is set aside (0 = stock, 1 = cruise holds
+    # the set speed), and from BLEND_START_MPH up a cap on cruise acceleration: scaled by how far below the set speed
+    # we are, and almost nothing in a curve.
     md_action = sm['modelV2'].action
     in_curve = self.predicted_lat_accel(sm['modelV2'], v_ego) > CURVE_LAT_ACCEL
-    use_e2e = self.hold_speed_use_e2e(v_ego, md_action.desiredAcceleration, md_action.shouldStop, in_curve)
-    if self._highway:
+    hold_w, speed_w = self.hold_speed_weight(v_ego, md_action.desiredAcceleration, md_action.shouldStop, in_curve)
+    if v_ego * CV.MS_TO_MPH > BLEND_START_MPH:
       a_max = float(np.interp((v_cruise - v_ego) * CV.MS_TO_MPH, HW_GAP_MPH, HW_ACCEL_MAX))
       if in_curve:
         a_max = min(a_max, CURVE_ACCEL_MAX)
@@ -147,17 +148,19 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
-    # Local change (hold set speed on the highway): the model's acceleration only competes when hold_speed_use_e2e()
-    # allows it.
-    if use_e2e:
-      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    # Local change (hold set speed on the highway): the model's limit is relaxed toward cruise by hold_w, so it fades
+    # out between BLEND_START_MPH and BLEND_END_MPH instead of switching off.
+    output_a_target_e2e += hold_w * max(self.a_cruise - output_a_target_e2e, 0.0)
+    candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
-    # Local change: while something else is in control, keep cruise's starting point at the current accel, so when
-    # cruise takes over it ramps up at its jerk limit instead of jumping to full acceleration.
-    if v_ego * CV.MS_TO_MPH > SMOOTH_HANDOVER_MPH and self.mpc.source != LongitudinalPlanSource.cruise:
+    # Local change: while following a lead (MPC in control), keep cruise's starting point at the current accel, so
+    # when cruise takes over it ramps up at its jerk limit instead of jumping. (Not for the model: its handover is
+    # already gradual via hold_w, and clamping here would pull the blend back to the model's value.)
+    if v_ego * CV.MS_TO_MPH > SMOOTH_HANDOVER_MPH and self.mpc.source not in (LongitudinalPlanSource.cruise,
+                                                                               LongitudinalPlanSource.e2e):
       self.a_cruise = min(self.a_cruise, float(self.output_a_target))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
@@ -169,25 +172,22 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return 0.0
     return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
 
-  def hold_speed_use_e2e(self, v_ego, model_accel, model_should_stop, in_curve):
+  def hold_speed_weight(self, v_ego, model_accel, model_should_stop, in_curve):
     """Local change: the driving model otherwise caps highway speed below the set speed even with nothing ahead.
-    In highway mode (above HOLD_SPEED_ENTER_MPH until below HOLD_SPEED_EXIT_MPH) its acceleration only counts while
-    it signals a stop, slows for something (below E2E_BRAKE_ENTER until it eases past E2E_BRAKE_EXIT) or the road
-    curves, and for E2E_RELEASE_S after that. Stops, lights and slower driving are unchanged."""
-    mph = v_ego * CV.MS_TO_MPH
-    if mph > HOLD_SPEED_ENTER_MPH:
-      self._highway = True
-    elif mph < HOLD_SPEED_EXIT_MPH:
-      self._highway = False
-    if not self._highway:
-      self._e2e_hold = 0.0
-      return True
-    braking = model_should_stop or model_accel < E2E_BRAKE_ENTER or (self._e2e_hold > 0.0 and model_accel < E2E_BRAKE_EXIT)
-    if braking or in_curve:
-      self._e2e_hold = E2E_RELEASE_S
+    Returns (hold_w, speed_w). speed_w rises from 0 at BLEND_START_MPH to 1 at BLEND_END_MPH. hold_w is speed_w,
+    except it drops to 0 while the model signals a stop, slows for something (below E2E_BRAKE_ENTER until it eases
+    past E2E_BRAKE_EXIT) or the road curves, and then climbs back over E2E_RELEASE_S. Stops, lights and slower
+    driving are unchanged."""
+    speed_w = float(np.clip((v_ego * CV.MS_TO_MPH - BLEND_START_MPH) / (BLEND_END_MPH - BLEND_START_MPH), 0.0, 1.0))
+    if model_should_stop or model_accel < E2E_BRAKE_ENTER:
+      self._e2e_braking = True
+    elif model_accel > E2E_BRAKE_EXIT:
+      self._e2e_braking = False
+    if self._e2e_braking or in_curve:
+      self._release = 0.0
     else:
-      self._e2e_hold = max(self._e2e_hold - self.dt, 0.0)
-    return model_should_stop or self._e2e_hold > 0.0
+      self._release = min(self._release + self.dt / E2E_RELEASE_S, 1.0)
+    return speed_w * self._release, speed_w
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
