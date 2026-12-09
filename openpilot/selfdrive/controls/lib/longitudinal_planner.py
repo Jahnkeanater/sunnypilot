@@ -37,6 +37,9 @@ NUDGE_RELEASE = 1.5          # m/s^3: how fast it lets go
 TRUST_BUILD_S = 2.0          # s for trust to rise 0 -> 1 on open road
 TRUST_RELEASE_S = 0.3        # s for trust to fall 1 -> 0
 LEAD_TIME_GAP_S = [1.5, 3.0] # time gap to a lead car: no push below the first, full push beyond the second
+PLAN_SLOWDOWN_MS = [-2.0, -0.8]  # m/s the model's plan (avg speed over its horizon) runs below the current speed:
+                                 # no push below the first, full push above the second
+PLAN_FILTER_S = 0.3          # s: smooths 1-3 frame blips in the plan (as AccelBoost does)
 E2E_BRAKE_ENTER = -0.30      # m/s^2: the model, even with the push added, still slows the car: it is slowing for
 E2E_BRAKE_EXIT = -0.05       # something (no push) until model + push eases past E2E_BRAKE_EXIT...
 E2E_BRAKE_HARD = -0.40       # m/s^2: ...and the model braking this hard always counts, whatever the push
@@ -74,6 +77,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_should_stop = False
     self._e2e_braking = False  # local change: see speed_nudge()
     self._trust = 0.0
+    self._plan_ahead = None  # local change: filtered plan slowdown signal, see speed_nudge()
     self.nudge = 0.0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
@@ -105,6 +109,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.accel_boost.reset()
       self.curve_speed.reset()
       self._trust = self.nudge = 0.0  # local change: speed nudge starts over
+      self._plan_ahead = None
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -165,8 +170,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # stacking on the boost. Cruise and the MPC are still candidates, so they cap it.
     lead = sm['radarState'].leadOne
     lead_gap_s = lead.dRel / max(v_ego, 1.0) if lead.present else float('inf')
+    pos = sm['modelV2'].position
+    plan_ahead = pos.x[-1] / pos.t[-1] - max(v_ego, 1.0) if len(pos.x) and len(pos.t) and pos.t[-1] > 0 else 0.0
     output_a_target_e2e += self.speed_nudge(v_ego, v_cruise, output_a_target_e2e, md_action.desiredAcceleration,
-                                            md_action.shouldStop, in_curve, lead_gap_s)
+                                            md_action.shouldStop, in_curve, lead_gap_s, plan_ahead)
     candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
@@ -188,14 +195,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return 0.0
     return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
 
-  def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s):
+  def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s, plan_ahead=0.0):
     """Local change: the driving model otherwise settles below the set speed even with nothing ahead (it simply
     doesn't accelerate). Returns a push (m/s^2) to add to its acceleration: trust x (target - e2e_accel), clipped to
     0..NUDGE_MAX and rate-limited, where target comes from NUDGE_TARGET_ACCEL and e2e_accel is the model's
     accel after AccelBoost and the curve offset (model_accel is the raw model output). Trust fades in over
-    NUDGE_FADE_MPH and with the time gap to a lead car, and drops to 0 while the model signals a stop, slows for
-    something (judged with the push added, or braking harder than E2E_BRAKE_HARD) or the road curves. Trust builds
-    over TRUST_BUILD_S and drops within TRUST_RELEASE_S."""
+    NUDGE_FADE_MPH, with the time gap to a lead car and as the model's plan shows a slowdown ahead (plan_ahead: the
+    plan's average speed minus the current speed, m/s; PLAN_SLOWDOWN_MS), and drops to 0 while the model signals a
+    stop, slows for something (judged with the push added, or braking harder than E2E_BRAKE_HARD) or the road curves.
+    Trust builds over TRUST_BUILD_S and drops within TRUST_RELEASE_S."""
     mph = v_ego * CV.MS_TO_MPH
     gap_mph = (v_cruise - v_ego) * CV.MS_TO_MPH
     # Judge braking on the model's accel after the push, so a model merely resisting the push isn't taken for braking
@@ -205,6 +213,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     elif net > E2E_BRAKE_EXIT:
       self._e2e_braking = False
     trust_target = float(np.interp(mph, NUDGE_FADE_MPH, [0.0, 1.0])) * float(np.interp(lead_gap_s, LEAD_TIME_GAP_S, [0.0, 1.0]))
+    pa_prev = getattr(self, "_plan_ahead", None)
+    self._plan_ahead = plan_ahead if pa_prev is None else pa_prev + (plan_ahead - pa_prev) * self.dt / (PLAN_FILTER_S + self.dt)
+    trust_target *= float(np.interp(self._plan_ahead, PLAN_SLOWDOWN_MS, [0.0, 1.0]))
     if self._e2e_braking or in_curve:
       trust_target = 0.0
     if trust_target > self._trust:
