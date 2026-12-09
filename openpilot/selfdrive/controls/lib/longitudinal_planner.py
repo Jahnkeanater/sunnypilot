@@ -23,18 +23,29 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
-# Local change (hold set speed on the highway, v3), see LongitudinalPlanner.hold_speed_weight()
-BLEND_START_MPH = 35.0       # below this the model sets the speed (stock behavior)...
-BLEND_END_MPH = 45.0         # ...and from here up cruise holds the set speed; in between the two are blended
-E2E_BRAKE_ENTER = -0.30      # m/s^2: the model is slowing for something...
-E2E_BRAKE_EXIT = -0.05       # m/s^2: ...until it eases past this
-E2E_RELEASE_S = 2.5          # s to hand back to cruise after the model stops slowing or a curve ends
-CURVE_LAT_ACCEL = 1.0        # m/s^2 lateral accel predicted within CURVE_LOOKAHEAD_S: in a curve
+# Local change (hold set speed on the highway, v4 "speed nudge"), see LongitudinalPlanner.speed_nudge()
+# Like Blendful for steering (trust x (lane center - model's path)): the model stays in charge of speed, and a push of
+# trust x (gentle target accel - model's accel) is added to its acceleration, rate-limited. The target is
+# NUDGE_GAIN per mph below the set speed, so the push only fills in what the model is short of. Cruise and lead
+# following still cap the result, so it can't pass the set speed or close in on a car ahead.
+NUDGE_FADE_MPH = [30., 40.]  # trust fades in over this range; none below (stock city driving)
+NUDGE_GAIN = 0.05            # m/s^2 target accel per mph below the set speed (0.5 at 10 mph under)
+NUDGE_MAX = 0.5              # m/s^2: the most the push may add to the model's accel
+NUDGE_BUILD = 0.25           # m/s^3: how fast the push may grow
+NUDGE_RELEASE = 1.5          # m/s^3: how fast it lets go
+TRUST_BUILD_S = 2.0          # s for trust to rise 0 -> 1 on open road
+TRUST_RELEASE_S = 0.3        # s for trust to fall 1 -> 0
+LEAD_TIME_GAP_S = [1.5, 3.0] # time gap to a lead car: no push below the first, full push beyond the second
+E2E_BRAKE_ENTER = -0.30      # m/s^2: the model, even with the push added, still slows the car: it is slowing for
+E2E_BRAKE_EXIT = -0.05       # something (no push) until model + push eases past E2E_BRAKE_EXIT...
+E2E_BRAKE_HARD = -0.80       # m/s^2: ...and the model braking this hard always counts, whatever the push
+CURVE_LAT_ACCEL = 1.0        # m/s^2 lateral accel predicted within CURVE_LOOKAHEAD_S: in a curve (no push)
 CURVE_LOOKAHEAD_S = 4.0
+CRUISE_CAP_MPH = 35.0        # above this, cruise acceleration is capped as below
 HW_GAP_MPH = [1., 5., 10., 20.]      # mph below the set speed...
-HW_ACCEL_MAX = [0.2, 0.5, 0.8, 1.1]  # ...and the most cruise may accelerate for it above BLEND_START_MPH (m/s^2)
+HW_ACCEL_MAX = [0.2, 0.5, 0.8, 1.1]  # ...and the most cruise may accelerate for it (m/s^2)
 CURVE_ACCEL_MAX = 0.2        # m/s^2: the most cruise may accelerate in a curve
-SMOOTH_HANDOVER_MPH = 30.0   # above this, cruise takes over from the current accel (jerk-limited), not a jump
+SMOOTH_HANDOVER_MPH = 30.0   # above this, cruise takes over from a lead's accel (jerk-limited), not a jump
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
@@ -60,8 +71,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = init_a
     self.output_a_target = init_a
     self.output_should_stop = False
-    self._e2e_braking = False  # local change: see hold_speed_weight()
-    self._release = 1.0
+    self._e2e_braking = False  # local change: see speed_nudge()
+    self._trust = 0.0
+    self.nudge = 0.0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -91,6 +103,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.a_cruise = self.output_a_target
       self.accel_boost.reset()
       self.curve_speed.reset()
+      self._trust = self.nudge = 0.0  # local change: speed nudge starts over
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -131,13 +144,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt)
-    # Local change (hold set speed, v3): how much the model's speed choice is set aside (0 = stock, 1 = cruise holds
-    # the set speed), and from BLEND_START_MPH up a cap on cruise acceleration: scaled by how far below the set speed
-    # we are, and almost nothing in a curve.
+    # Local change (hold set speed, v4): work out the speed nudge for the model (added below), and from CRUISE_CAP_MPH
+    # up cap cruise acceleration by how far below the set speed we are (almost nothing in a curve).
     md_action = sm['modelV2'].action
     in_curve = self.predicted_lat_accel(sm['modelV2'], v_ego) > CURVE_LAT_ACCEL
-    hold_w, speed_w = self.hold_speed_weight(v_ego, md_action.desiredAcceleration, md_action.shouldStop, in_curve)
-    if v_ego * CV.MS_TO_MPH > BLEND_START_MPH:
+    lead = sm['radarState'].leadOne
+    lead_gap_s = lead.dRel / max(v_ego, 1.0) if lead.present else float('inf')
+    nudge = self.speed_nudge(v_ego, v_cruise, md_action.desiredAcceleration, md_action.shouldStop, in_curve, lead_gap_s)
+    if v_ego * CV.MS_TO_MPH > CRUISE_CAP_MPH:
       a_max = float(np.interp((v_cruise - v_ego) * CV.MS_TO_MPH, HW_GAP_MPH, HW_ACCEL_MAX))
       if in_curve:
         a_max = min(a_max, CURVE_ACCEL_MAX)
@@ -148,9 +162,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
-    # Local change (hold set speed on the highway): the model's limit is relaxed toward cruise by hold_w, so it fades
-    # out between BLEND_START_MPH and BLEND_END_MPH instead of switching off.
-    output_a_target_e2e += hold_w * max(self.a_cruise - output_a_target_e2e, 0.0)
+    # Local change (hold set speed on the highway, v4): add the speed nudge to the model's acceleration. Cruise and
+    # the MPC are still candidates, so they cap it.
+    output_a_target_e2e += nudge
     candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
@@ -158,7 +172,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     # Local change: while following a lead (MPC in control), keep cruise's starting point at the current accel, so
     # when cruise takes over it ramps up at its jerk limit instead of jumping. (Not for the model: its handover is
-    # already gradual via hold_w, and clamping here would pull the blend back to the model's value.)
+    # already gradual via the speed nudge, and clamping here would hold cruise down while the model drives.)
     if v_ego * CV.MS_TO_MPH > SMOOTH_HANDOVER_MPH and self.mpc.source not in (LongitudinalPlanSource.cruise,
                                                                                LongitudinalPlanSource.e2e):
       self.a_cruise = min(self.a_cruise, float(self.output_a_target))
@@ -172,22 +186,34 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return 0.0
     return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
 
-  def hold_speed_weight(self, v_ego, model_accel, model_should_stop, in_curve):
-    """Local change: the driving model otherwise caps highway speed below the set speed even with nothing ahead.
-    Returns (hold_w, speed_w). speed_w rises from 0 at BLEND_START_MPH to 1 at BLEND_END_MPH. hold_w is speed_w,
-    except it drops to 0 while the model signals a stop, slows for something (below E2E_BRAKE_ENTER until it eases
-    past E2E_BRAKE_EXIT) or the road curves, and then climbs back over E2E_RELEASE_S. Stops, lights and slower
-    driving are unchanged."""
-    speed_w = float(np.clip((v_ego * CV.MS_TO_MPH - BLEND_START_MPH) / (BLEND_END_MPH - BLEND_START_MPH), 0.0, 1.0))
-    if model_should_stop or model_accel < E2E_BRAKE_ENTER:
+  def speed_nudge(self, v_ego, v_cruise, model_accel, model_should_stop, in_curve, lead_gap_s):
+    """Local change: the driving model otherwise settles below the set speed even with nothing ahead (it simply
+    doesn't accelerate). Returns a push (m/s^2) to add to its acceleration: trust x (target - model accel), clipped to
+    0..NUDGE_MAX and rate-limited, where target = NUDGE_GAIN per mph below the set speed. Trust fades in over
+    NUDGE_FADE_MPH and with the time gap to a lead car, and drops to 0 while the model signals a stop, slows for
+    something (judged with the push added, or braking harder than E2E_BRAKE_HARD) or the road curves. Trust builds
+    over TRUST_BUILD_S and drops within TRUST_RELEASE_S."""
+    mph = v_ego * CV.MS_TO_MPH
+    gap_mph = (v_cruise - v_ego) * CV.MS_TO_MPH
+    # Judge braking on the model's accel after the push, so a model merely resisting the push isn't taken for braking
+    net = model_accel + self.nudge
+    if model_should_stop or net < E2E_BRAKE_ENTER or model_accel < E2E_BRAKE_HARD:
       self._e2e_braking = True
-    elif model_accel > E2E_BRAKE_EXIT:
+    elif net > E2E_BRAKE_EXIT:
       self._e2e_braking = False
+    trust_target = float(np.interp(mph, NUDGE_FADE_MPH, [0.0, 1.0])) * float(np.interp(lead_gap_s, LEAD_TIME_GAP_S, [0.0, 1.0]))
     if self._e2e_braking or in_curve:
-      self._release = 0.0
+      trust_target = 0.0
+    if trust_target > self._trust:
+      self._trust = min(trust_target, self._trust + self.dt / TRUST_BUILD_S)
     else:
-      self._release = min(self._release + self.dt / E2E_RELEASE_S, 1.0)
-    return speed_w * self._release, speed_w
+      self._trust = max(trust_target, self._trust - self.dt / TRUST_RELEASE_S)
+    target = self._trust * float(np.clip(NUDGE_GAIN * gap_mph - model_accel, 0.0, NUDGE_MAX))
+    if target > self.nudge:
+      self.nudge = min(target, self.nudge + NUDGE_BUILD * self.dt)
+    else:
+      self.nudge = max(target, self.nudge - NUDGE_RELEASE * self.dt)
+    return self.nudge
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
