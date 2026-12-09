@@ -144,13 +144,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt)
-    # Local change (hold set speed, v4): work out the speed nudge for the model (added below), and from CRUISE_CAP_MPH
-    # up cap cruise acceleration by how far below the set speed we are (almost nothing in a curve).
+    # Local change (hold set speed, v4): from CRUISE_CAP_MPH up cap cruise acceleration by how far below the set speed
+    # we are (almost nothing in a curve). The speed nudge for the model is added further down.
     md_action = sm['modelV2'].action
     in_curve = self.predicted_lat_accel(sm['modelV2'], v_ego) > CURVE_LAT_ACCEL
-    lead = sm['radarState'].leadOne
-    lead_gap_s = lead.dRel / max(v_ego, 1.0) if lead.present else float('inf')
-    nudge = self.speed_nudge(v_ego, v_cruise, md_action.desiredAcceleration, md_action.shouldStop, in_curve, lead_gap_s)
     if v_ego * CV.MS_TO_MPH > CRUISE_CAP_MPH:
       a_max = float(np.interp((v_cruise - v_ego) * CV.MS_TO_MPH, HW_GAP_MPH, HW_ACCEL_MAX))
       if in_curve:
@@ -162,9 +159,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
-    # Local change (hold set speed on the highway, v4): add the speed nudge to the model's acceleration. Cruise and
-    # the MPC are still candidates, so they cap it.
-    output_a_target_e2e += nudge
+    # Local change (hold set speed on the highway, v4): add the speed nudge to the model's acceleration. It's measured
+    # against the accel after AccelBoost and the curve offset, so it fills in only what's still missing instead of
+    # stacking on the boost. Cruise and the MPC are still candidates, so they cap it.
+    lead = sm['radarState'].leadOne
+    lead_gap_s = lead.dRel / max(v_ego, 1.0) if lead.present else float('inf')
+    output_a_target_e2e += self.speed_nudge(v_ego, v_cruise, output_a_target_e2e, md_action.desiredAcceleration,
+                                            md_action.shouldStop, in_curve, lead_gap_s)
     candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
@@ -186,17 +187,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return 0.0
     return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
 
-  def speed_nudge(self, v_ego, v_cruise, model_accel, model_should_stop, in_curve, lead_gap_s):
+  def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s):
     """Local change: the driving model otherwise settles below the set speed even with nothing ahead (it simply
-    doesn't accelerate). Returns a push (m/s^2) to add to its acceleration: trust x (target - model accel), clipped to
-    0..NUDGE_MAX and rate-limited, where target = NUDGE_GAIN per mph below the set speed. Trust fades in over
+    doesn't accelerate). Returns a push (m/s^2) to add to its acceleration: trust x (target - e2e_accel), clipped to
+    0..NUDGE_MAX and rate-limited, where target = NUDGE_GAIN per mph below the set speed and e2e_accel is the model's
+    accel after AccelBoost and the curve offset (model_accel is the raw model output). Trust fades in over
     NUDGE_FADE_MPH and with the time gap to a lead car, and drops to 0 while the model signals a stop, slows for
     something (judged with the push added, or braking harder than E2E_BRAKE_HARD) or the road curves. Trust builds
     over TRUST_BUILD_S and drops within TRUST_RELEASE_S."""
     mph = v_ego * CV.MS_TO_MPH
     gap_mph = (v_cruise - v_ego) * CV.MS_TO_MPH
     # Judge braking on the model's accel after the push, so a model merely resisting the push isn't taken for braking
-    net = model_accel + self.nudge
+    net = e2e_accel + self.nudge
     if model_should_stop or net < E2E_BRAKE_ENTER or model_accel < E2E_BRAKE_HARD:
       self._e2e_braking = True
     elif net > E2E_BRAKE_EXIT:
@@ -208,7 +210,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self._trust = min(trust_target, self._trust + self.dt / TRUST_BUILD_S)
     else:
       self._trust = max(trust_target, self._trust - self.dt / TRUST_RELEASE_S)
-    target = self._trust * float(np.clip(NUDGE_GAIN * gap_mph - model_accel, 0.0, NUDGE_MAX))
+    target = self._trust * float(np.clip(NUDGE_GAIN * gap_mph - e2e_accel, 0.0, NUDGE_MAX))
     if target > self.nudge:
       self.nudge = min(target, self.nudge + NUDGE_BUILD * self.dt)
     else:
