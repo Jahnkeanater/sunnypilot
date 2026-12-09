@@ -26,10 +26,11 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # Local change (hold set speed on the highway, v4 "speed nudge"), see LongitudinalPlanner.speed_nudge()
 # Like Blendful for steering (trust x (lane center - model's path)): the model stays in charge of speed, and a push of
 # trust x (gentle target accel - model's accel) is added to its acceleration, rate-limited. The target is
-# NUDGE_GAIN per mph below the set speed, so the push only fills in what the model is short of. Cruise and lead
-# following still cap the result, so it can't pass the set speed or close in on a car ahead.
+# NUDGE_TARGET_ACCEL for how far below the set speed we are, so the push only fills in what the model is short of.
+# Cruise and lead following still cap the result, so it can't pass the set speed or close in on a car ahead.
 NUDGE_FADE_MPH = [30., 40.]  # trust fades in over this range; none below (stock city driving)
-NUDGE_GAIN = 0.05            # m/s^2 target accel per mph below the set speed (0.5 at 10 mph under)
+NUDGE_TARGET_GAP_MPH = [0., 0.5, 1., 2., 5., 10., 20.]       # mph below the set speed...
+NUDGE_TARGET_ACCEL = [0., 0.15, 0.25, 0.4, 0.5, 0.55, 1.0]  # ...and the target accel (m/s^2): firm until the last mph
 NUDGE_MAX = 0.5              # m/s^2: the most the push may add to the model's accel
 NUDGE_BUILD = 0.25           # m/s^3: how fast the push may grow
 NUDGE_RELEASE = 1.5          # m/s^3: how fast it lets go
@@ -38,12 +39,12 @@ TRUST_RELEASE_S = 0.3        # s for trust to fall 1 -> 0
 LEAD_TIME_GAP_S = [1.5, 3.0] # time gap to a lead car: no push below the first, full push beyond the second
 E2E_BRAKE_ENTER = -0.30      # m/s^2: the model, even with the push added, still slows the car: it is slowing for
 E2E_BRAKE_EXIT = -0.05       # something (no push) until model + push eases past E2E_BRAKE_EXIT...
-E2E_BRAKE_HARD = -0.80       # m/s^2: ...and the model braking this hard always counts, whatever the push
+E2E_BRAKE_HARD = -0.40       # m/s^2: ...and the model braking this hard always counts, whatever the push
 CURVE_LAT_ACCEL = 1.0        # m/s^2 lateral accel predicted within CURVE_LOOKAHEAD_S: in a curve (no push)
 CURVE_LOOKAHEAD_S = 4.0
 CRUISE_CAP_MPH = 35.0        # above this, cruise acceleration is capped as below
-HW_GAP_MPH = [1., 5., 10., 20.]      # mph below the set speed...
-HW_ACCEL_MAX = [0.2, 0.5, 0.8, 1.1]  # ...and the most cruise may accelerate for it (m/s^2)
+HW_GAP_MPH = [0.5, 1., 2., 5., 10., 20.]          # mph below the set speed...
+HW_ACCEL_MAX = [0.15, 0.25, 0.4, 0.55, 0.8, 1.1]  # ...and the most cruise may accelerate for it (m/s^2)
 CURVE_ACCEL_MAX = 0.2        # m/s^2: the most cruise may accelerate in a curve
 SMOOTH_HANDOVER_MPH = 30.0   # above this, cruise takes over from a lead's accel (jerk-limited), not a jump
 
@@ -190,7 +191,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
   def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s):
     """Local change: the driving model otherwise settles below the set speed even with nothing ahead (it simply
     doesn't accelerate). Returns a push (m/s^2) to add to its acceleration: trust x (target - e2e_accel), clipped to
-    0..NUDGE_MAX and rate-limited, where target = NUDGE_GAIN per mph below the set speed and e2e_accel is the model's
+    0..NUDGE_MAX and rate-limited, where target comes from NUDGE_TARGET_ACCEL and e2e_accel is the model's
     accel after AccelBoost and the curve offset (model_accel is the raw model output). Trust fades in over
     NUDGE_FADE_MPH and with the time gap to a lead car, and drops to 0 while the model signals a stop, slows for
     something (judged with the push added, or braking harder than E2E_BRAKE_HARD) or the road curves. Trust builds
@@ -210,7 +211,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self._trust = min(trust_target, self._trust + self.dt / TRUST_BUILD_S)
     else:
       self._trust = max(trust_target, self._trust - self.dt / TRUST_RELEASE_S)
-    target = self._trust * float(np.clip(NUDGE_GAIN * gap_mph - e2e_accel, 0.0, NUDGE_MAX))
+    target_accel = float(np.interp(gap_mph, NUDGE_TARGET_GAP_MPH, NUDGE_TARGET_ACCEL))
+    target = self._trust * float(np.clip(target_accel - e2e_accel, 0.0, NUDGE_MAX))
     if target > self.nudge:
       self.nudge = min(target, self.nudge + NUDGE_BUILD * self.dt)
     else:
