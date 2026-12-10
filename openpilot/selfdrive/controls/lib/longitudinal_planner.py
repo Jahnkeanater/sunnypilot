@@ -40,6 +40,20 @@ LEAD_TIME_GAP_S = [1.5, 3.0] # time gap to a lead car: no push below the first, 
 PLAN_SLOWDOWN_MS = [-2.0, -0.8]  # m/s the model's plan (avg speed over its horizon) runs below the current speed:
                                  # no push below the first, full push above the second
 PLAN_FILTER_S = 0.3          # s: smooths 1-3 frame blips in the plan (as AccelBoost does)
+
+# Local change (v4.3), see LongitudinalPlanner.curve_steer_decel(): slow for curves sharper than the car can steer
+CURVE_STEER_LIMIT_MPH = [25., 35., 45., 55.]   # speed through the curve...
+CURVE_STEER_LIMIT = [2.0, 2.2, 2.8, 3.2]        # ...and the lateral accel (m/s^2) to plan for there. Measured on this
+                                                # car: full torque reaches ~1.8-2.3 at 20-39 mph; normal curves at
+                                                # 40-59 mph reach 2.8-3.3 without hitting the limit
+CURVE_LOOKAHEAD_STEER_S = 8.0    # s of the model's path to check
+CURVE_REACTION_S = 0.5           # s of travel not counted as braking distance
+CURVE_SLOW_MAX = 1.5             # m/s^2: the most it will ask to slow by
+CURVE_SLOW_FADE_MPH = [22., 32.] # fades in over this speed range (turns at intersections are left to the model)
+CURVE_ENGAGE = 0.3              # m/s^2 of needed slowing before it engages...
+CURVE_RELEASE = 0.1             # ...and below which it lets go (small needs never block accelerating out of a turn)
+CURVE_JERK_IN = 1.0              # m/s^3: how fast the slowdown may build
+CURVE_JERK_OUT = 0.5             # m/s^3: how fast it lets go
 E2E_BRAKE_ENTER = -0.30      # m/s^2: the model, even with the push added, still slows the car: it is slowing for
 E2E_BRAKE_EXIT = -0.05       # something (no push) until model + push eases past E2E_BRAKE_EXIT...
 E2E_BRAKE_HARD = -0.40       # m/s^2: ...and the model braking this hard always counts, whatever the push
@@ -78,6 +92,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._e2e_braking = False  # local change: see speed_nudge()
     self._trust = 0.0
     self._plan_ahead = None  # local change: filtered plan slowdown signal, see speed_nudge()
+    self._curve_ceiling = None  # local change (v4.3): accel ceiling for curves too sharp to steer, see curve_steer_decel()
     self.nudge = 0.0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
@@ -110,6 +125,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.curve_speed.reset()
       self._trust = self.nudge = 0.0  # local change: speed nudge starts over
       self._plan_ahead = None
+      self._curve_ceiling = None
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -175,6 +191,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e += self.speed_nudge(v_ego, v_cruise, output_a_target_e2e, md_action.desiredAcceleration,
                                             md_action.shouldStop, in_curve, lead_gap_s, plan_ahead)
     candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    # Local change (v4.3): ceiling for curves sharper than the car can steer at the current speed
+    curve_ceiling = self.curve_steer_ceiling(sm['modelV2'], v_ego, sm['vehicleParameters'].roll, prev_output_a_target)
+    if curve_ceiling is not None:
+      candidates.append((curve_ceiling, LongitudinalPlanSource.e2e, False))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
@@ -194,6 +214,53 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if len(yaw) == 0 or len(t) != len(yaw):
       return 0.0
     return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
+
+  def curve_steer_decel(self, model, v_ego, roll):
+    """Local change (v4.3): deceleration (m/s^2, >= 0) needed to reach each point of the model's path within
+    CURVE_LOOKAHEAD_STEER_S at a speed whose lateral accel stays within CURVE_STEER_LIMIT for that speed (roll
+    included), faded in
+    over CURVE_SLOW_FADE_MPH and capped at CURVE_SLOW_MAX."""
+    fade = float(np.interp(v_ego * CV.MS_TO_MPH, CURVE_SLOW_FADE_MPH, [0.0, 1.0]))
+    if fade == 0.0:
+      return 0.0
+    pos, vel, yaw = model.position, model.velocity, model.orientationRate
+    n = min(len(pos.x), len(pos.t), len(vel.x), len(yaw.z))
+    need = 0.0
+    for i in range(n):
+      if pos.t[i] > CURVE_LOOKAHEAD_STEER_S:
+        break
+      kappa = yaw.z[i] / max(vel.x[i], 1.0)  # path curvature, 1/m (signed)
+      if abs(kappa) < 1e-4:
+        continue
+      v_safe = v_ego
+      for _ in range(3):  # the limit depends on the speed through the curve: settle on a consistent safe speed
+        limit = float(np.interp(v_safe * CV.MS_TO_MPH, CURVE_STEER_LIMIT_MPH, CURVE_STEER_LIMIT))
+        limit = max(limit + 9.81 * roll * float(np.sign(kappa)), 0.5)  # banking helps or hurts
+        v_safe = (limit / abs(kappa)) ** 0.5
+      if v_ego <= v_safe:
+        continue
+      dist = max(pos.x[i] - v_ego * CURVE_REACTION_S, 1.0)
+      need = max(need, (v_ego ** 2 - v_safe ** 2) / (2.0 * dist))
+    return min(need * fade, CURVE_SLOW_MAX)
+
+  def curve_steer_ceiling(self, model, v_ego, roll, prev_accel):
+    """Local change (v4.3): accel ceiling from curve_steer_decel(), starting from the current accel and moving
+    toward the target at CURVE_JERK_IN (tighter) / CURVE_JERK_OUT (looser). None when not needed."""
+    need = self.curve_steer_decel(model, v_ego, roll)
+    c = getattr(self, "_curve_ceiling", None)
+    if need < (CURVE_ENGAGE if c is None else CURVE_RELEASE):  # deadband: engage at CURVE_ENGAGE, let go below CURVE_RELEASE
+      need = 0.0
+    if need > 0.0:
+      target = -need
+      if c is None:
+        c = max(float(prev_accel), target)
+      c = max(target, c - CURVE_JERK_IN * self.dt) if target < c else min(target, c + CURVE_JERK_OUT * self.dt)
+    elif c is not None:
+      c += CURVE_JERK_OUT * self.dt
+      if c > max(float(prev_accel), 0.0) + 0.5:
+        c = None
+    self._curve_ceiling = c
+    return c
 
   def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s, plan_ahead=0.0):
     """Local change: the driving model otherwise settles below the set speed even with nothing ahead (it simply
