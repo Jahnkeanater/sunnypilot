@@ -17,6 +17,8 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.cereal import custom  # local change (v4.5)
+import openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller as scc_vision  # local change (v4.5)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -41,22 +43,15 @@ PLAN_SLOWDOWN_MS = [-2.0, -0.8]  # m/s the model's plan (avg speed over its hori
                                  # no push below the first, full push above the second
 PLAN_FILTER_S = 0.3          # s: smooths 1-3 frame blips in the plan (as AccelBoost does)
 
-# Local change (v4.3), see LongitudinalPlanner.curve_steer_decel(): slow for curves sharper than the car can steer
-CURVE_STEER_LIMIT_MPH = [25., 35., 45., 55.]   # speed through the curve...
-CURVE_STEER_LIMIT = [1.8, 2.2, 2.8, 3.1]        # ...and the lateral accel (m/s^2) to plan for there. Measured on this
-                                                # car: full torque reaches ~1.8-2.3 at 20-39 mph; at 44-53 mph it hit
-                                                # full torque at 3.1-3.3, while most curves there stay under 2.8
-CURVE_LOOKAHEAD_STEER_S = 10.0   # s of the model's path to check
-CURVE_REACTION_S = 0.5           # s of travel not counted as braking distance
-CURVE_SLOW_MAX = 1.5             # m/s^2: the most it will ask to slow by
-CURVE_MIN_SAFE_MPH = 22.0        # curves needing less than this are beyond what openpilot can steer here at any
-                                 # reasonable speed (low-speed corners need more wheel than the torque limit allows,
-                                 # whatever the speed): left to the model and the driver
-CURVE_MIN_EGO_MPH = 22.0         # below this the model handles curves on its own
-CURVE_ENGAGE = 0.3              # m/s^2 of needed slowing before it engages...
-CURVE_RELEASE = 0.1             # ...and below which it lets go (small needs never block accelerating out of a turn)
-CURVE_JERK_IN = 1.0              # m/s^3: how fast the slowdown may build
-CURVE_JERK_OUT = 0.5             # m/s^3: how fast it lets go
+# Local change (v4.5): braking for curves is left to the model and Smart Cruise Control - Vision (SCC-V), which is
+# left as stock at highway speeds. See tune_scc_vision() and scc_vision_cruise_decel_min().
+SCCV_TUNE_FADE_MPH = [45., 55.]       # SCC-V's sooner-start settings below apply up to 45 mph, stock from 55 mph
+SCCV_ENTER_LAT_ACCEL = 1.0            # predicted lateral accel (m/s^2) that starts SCC-V's curve slowdown (stock 1.3)...
+SCCV_ABORT_LAT_ACCEL = 0.8            # ...and below which it is called off again (stock 1.1)
+SCCV_ENTER_DECEL_BP = [1.0, 2.5]      # SCC-V's approach slowdown (stock values -0.2..-1.0) over this range (stock 1.3-3.0)
+SCCV_DECEL_PRED_BP = [2.0, 2.8]       # predicted lateral accel of the curve SCC-V is slowing for...
+SCCV_DECEL_MIN = [-0.5, -1.0]         # ...and how hard cruise may slow for it (stock limit A_CRUISE_MIN = -0.5)
+SCCV_DECEL_FADE_MPH = [55., 65.]      # the extra braking fades back to stock over this speed range
 E2E_BRAKE_ENTER = -0.30      # m/s^2: the model, even with the push added, still slows the car: it is slowing for
 E2E_BRAKE_EXIT = -0.05       # something (no push) until model + push eases past E2E_BRAKE_EXIT...
 E2E_BRAKE_HARD = -0.40       # m/s^2: ...and the model braking this hard always counts, whatever the push
@@ -69,13 +64,37 @@ CURVE_ACCEL_MAX = 0.2        # m/s^2: the most cruise may accelerate in a curve
 SMOOTH_HANDOVER_MPH = 30.0   # above this, cruise takes over from a lead's accel (jerk-limited), not a jump
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
   target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
-  target_accel = np.clip(target_accel, A_CRUISE_MIN, ACCEL_MAX)
+  target_accel = np.clip(target_accel, a_min, ACCEL_MAX)  # local change (v4.5): a_min, see scc_vision_cruise_decel_min()
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
   return target_accel
+
+
+# Local change (v4.5): SCC-V's stock settings, read from its module so the stock values are always the current ones
+SCCV_STOCK = dict(enter=scc_vision._ENTERING_PRED_LAT_ACC_TH, abort=scc_vision._ABORT_ENTERING_PRED_LAT_ACC_TH,
+                  bp=list(scc_vision._ENTERING_SMOOTH_DECEL_BP))
+
+
+def tune_scc_vision(v_ego):
+  """Local change (v4.5): set SCC-V's curve-slowdown start settings for the current speed: the sooner-start values up
+  to SCCV_TUNE_FADE_MPH[0], its stock values from SCCV_TUNE_FADE_MPH[1] (highway speeds unchanged), blended between.
+  SCC-V reads these module settings each time it runs."""
+  w = float(np.interp(v_ego * CV.MS_TO_MPH, SCCV_TUNE_FADE_MPH, [1.0, 0.0]))
+  scc_vision._ENTERING_PRED_LAT_ACC_TH = SCCV_STOCK["enter"] + w * (SCCV_ENTER_LAT_ACCEL - SCCV_STOCK["enter"])
+  scc_vision._ABORT_ENTERING_PRED_LAT_ACC_TH = SCCV_STOCK["abort"] + w * (SCCV_ABORT_LAT_ACCEL - SCCV_STOCK["abort"])
+  scc_vision._ENTERING_SMOOTH_DECEL_BP = [b + w * (t - b) for b, t in zip(SCCV_STOCK["bp"], SCCV_ENTER_DECEL_BP)]
+  return w
+
+
+def scc_vision_cruise_decel_min(v_ego, max_pred_lat_acc):
+  """Local change (v4.5): how hard cruise may slow while SCC-V sets the target speed: the stock A_CRUISE_MIN, going to
+  SCCV_DECEL_MIN[1] as the curve SCC-V predicts gets sharper (SCCV_DECEL_PRED_BP), back to stock at highway speeds
+  (SCCV_DECEL_FADE_MPH)."""
+  extra = float(np.interp(max_pred_lat_acc, SCCV_DECEL_PRED_BP, SCCV_DECEL_MIN)) - A_CRUISE_MIN
+  return A_CRUISE_MIN + extra * float(np.interp(v_ego * CV.MS_TO_MPH, SCCV_DECEL_FADE_MPH, [1.0, 0.0]))
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
@@ -95,7 +114,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._e2e_braking = False  # local change: see speed_nudge()
     self._trust = 0.0
     self._plan_ahead = None  # local change: filtered plan slowdown signal, see speed_nudge()
-    self._curve_ceiling = None  # local change (v4.3): accel ceiling for curves too sharp to steer, see curve_steer_decel()
     self.nudge = 0.0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
@@ -128,7 +146,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.curve_speed.reset()
       self._trust = self.nudge = 0.0  # local change: speed nudge starts over
       self._plan_ahead = None
-      self._curve_ceiling = None
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -138,6 +155,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
+    tune_scc_vision(v_ego)  # local change (v4.5): SCC-V starts a bit sooner below 45 mph, stock from 55 mph
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
@@ -168,14 +186,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt)
+    # Local change (v4.5): while SCC-V is the one lowering the target speed for a sharp curve, cruise may slow harder than
+    # the stock limit (see scc_vision_cruise_decel_min())
+    scc_vision_active = bool(self.scc.vision.is_active) and self.source == custom.LongitudinalPlanSP.LongitudinalPlanSource.sccVision
+    a_cruise_min = scc_vision_cruise_decel_min(v_ego, self.scc.vision.max_pred_lat_acc) if scc_vision_active else A_CRUISE_MIN
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, a_min=a_cruise_min)
     # Local change (hold set speed, v4): from CRUISE_CAP_MPH up cap cruise acceleration by how far below the set speed
     # we are (almost nothing in a curve). The speed nudge for the model is added further down.
     md_action = sm['modelV2'].action
     in_curve = self.predicted_lat_accel(sm['modelV2'], v_ego) > CURVE_LAT_ACCEL
     if v_ego * CV.MS_TO_MPH > CRUISE_CAP_MPH:
       a_max = float(np.interp((v_cruise - v_ego) * CV.MS_TO_MPH, HW_GAP_MPH, HW_ACCEL_MAX))
-      if in_curve:
+      if in_curve and not scc_vision_active:  # local change (v4.5): SCC-V shapes speed in its curves, incl. regaining it
         a_max = min(a_max, CURVE_ACCEL_MAX)
       self.a_cruise = min(self.a_cruise, a_max)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
@@ -194,10 +216,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e += self.speed_nudge(v_ego, v_cruise, output_a_target_e2e, md_action.desiredAcceleration,
                                             md_action.shouldStop, in_curve, lead_gap_s, plan_ahead)
     candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
-    # Local change (v4.3): ceiling for curves sharper than the car can steer at the current speed
-    curve_ceiling = self.curve_steer_ceiling(sm['modelV2'], v_ego, sm['vehicleParameters'].roll, prev_output_a_target)
-    if curve_ceiling is not None:
-      candidates.append((curve_ceiling, LongitudinalPlanSource.e2e, False))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
@@ -217,53 +235,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if len(yaw) == 0 or len(t) != len(yaw):
       return 0.0
     return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
-
-  def curve_steer_decel(self, model, v_ego, roll):
-    """Local change (v4.3): deceleration (m/s^2, >= 0) needed to reach each point of the model's path within
-    CURVE_LOOKAHEAD_STEER_S at a speed whose lateral accel stays within CURVE_STEER_LIMIT for that speed (roll
-    included), capped at CURVE_SLOW_MAX. Only curves whose safe speed is at least CURVE_MIN_SAFE_MPH count (tighter
-    corners are left to the model and the driver), and nothing below CURVE_MIN_EGO_MPH. No fade with the current
-    speed: once a curve counts, it keeps braking down to that curve's safe speed."""
-    if v_ego * CV.MS_TO_MPH < CURVE_MIN_EGO_MPH:
-      return 0.0
-    pos, vel, yaw = model.position, model.velocity, model.orientationRate
-    n = min(len(pos.x), len(pos.t), len(vel.x), len(yaw.z))
-    need = 0.0
-    for i in range(n):
-      if pos.t[i] > CURVE_LOOKAHEAD_STEER_S:
-        break
-      kappa = yaw.z[i] / max(vel.x[i], 1.0)  # path curvature, 1/m (signed)
-      if abs(kappa) < 1e-4:
-        continue
-      v_safe = v_ego
-      for _ in range(3):  # the limit depends on the speed through the curve: settle on a consistent safe speed
-        limit = float(np.interp(v_safe * CV.MS_TO_MPH, CURVE_STEER_LIMIT_MPH, CURVE_STEER_LIMIT))
-        limit = max(limit + 9.81 * roll * float(np.sign(kappa)), 0.5)  # banking helps or hurts
-        v_safe = (limit / abs(kappa)) ** 0.5
-      if v_ego <= v_safe or v_safe * CV.MS_TO_MPH < CURVE_MIN_SAFE_MPH:
-        continue
-      dist = max(pos.x[i] - v_ego * CURVE_REACTION_S, 1.0)
-      need = max(need, (v_ego ** 2 - v_safe ** 2) / (2.0 * dist))
-    return min(need, CURVE_SLOW_MAX)
-
-  def curve_steer_ceiling(self, model, v_ego, roll, prev_accel):
-    """Local change (v4.3): accel ceiling from curve_steer_decel(), starting from the current accel and moving
-    toward the target at CURVE_JERK_IN (tighter) / CURVE_JERK_OUT (looser). None when not needed."""
-    need = self.curve_steer_decel(model, v_ego, roll)
-    c = getattr(self, "_curve_ceiling", None)
-    if need < (CURVE_ENGAGE if c is None else CURVE_RELEASE):  # deadband: engage at CURVE_ENGAGE, let go below CURVE_RELEASE
-      need = 0.0
-    if need > 0.0:
-      target = -need
-      if c is None:
-        c = max(float(prev_accel), target)
-      c = max(target, c - CURVE_JERK_IN * self.dt) if target < c else min(target, c + CURVE_JERK_OUT * self.dt)
-    elif c is not None:
-      c += CURVE_JERK_OUT * self.dt
-      if c > max(float(prev_accel), 0.0) + 0.5:
-        c = None
-    self._curve_ceiling = c
-    return c
 
   def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s, plan_ahead=0.0):
     """Local change: the driving model otherwise settles below the set speed even with nothing ahead (it simply
