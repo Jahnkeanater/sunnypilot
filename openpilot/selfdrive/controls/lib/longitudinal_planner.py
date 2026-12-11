@@ -28,7 +28,7 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # trust x (gentle target accel - model's accel) is added to its acceleration, rate-limited. The target is
 # NUDGE_TARGET_ACCEL for how far below the set speed we are, so the push only fills in what the model is short of.
 # Cruise and lead following still cap the result, so it can't pass the set speed or close in on a car ahead.
-NUDGE_FADE_MPH = [30., 40.]  # trust fades in over this range; none below (stock city driving)
+NUDGE_FADE_MPH = [20., 30.]  # trust fades in over this range; none below (stock city driving)
 NUDGE_TARGET_GAP_MPH = [0., 0.5, 1., 2., 5., 10., 20.]       # mph below the set speed...
 NUDGE_TARGET_ACCEL = [0., 0.15, 0.25, 0.4, 0.5, 0.55, 1.0]  # ...and the target accel (m/s^2): firm until the last mph
 NUDGE_MAX = 0.5              # m/s^2: the most the push may add to the model's accel
@@ -43,13 +43,16 @@ PLAN_FILTER_S = 0.3          # s: smooths 1-3 frame blips in the plan (as AccelB
 
 # Local change (v4.3), see LongitudinalPlanner.curve_steer_decel(): slow for curves sharper than the car can steer
 CURVE_STEER_LIMIT_MPH = [25., 35., 45., 55.]   # speed through the curve...
-CURVE_STEER_LIMIT = [2.0, 2.2, 2.8, 3.2]        # ...and the lateral accel (m/s^2) to plan for there. Measured on this
-                                                # car: full torque reaches ~1.8-2.3 at 20-39 mph; normal curves at
-                                                # 40-59 mph reach 2.8-3.3 without hitting the limit
-CURVE_LOOKAHEAD_STEER_S = 8.0    # s of the model's path to check
+CURVE_STEER_LIMIT = [1.8, 2.2, 2.8, 3.1]        # ...and the lateral accel (m/s^2) to plan for there. Measured on this
+                                                # car: full torque reaches ~1.8-2.3 at 20-39 mph; at 44-53 mph it hit
+                                                # full torque at 3.1-3.3, while most curves there stay under 2.8
+CURVE_LOOKAHEAD_STEER_S = 10.0   # s of the model's path to check
 CURVE_REACTION_S = 0.5           # s of travel not counted as braking distance
 CURVE_SLOW_MAX = 1.5             # m/s^2: the most it will ask to slow by
-CURVE_SLOW_FADE_MPH = [22., 32.] # fades in over this speed range (turns at intersections are left to the model)
+CURVE_MIN_SAFE_MPH = 22.0        # curves needing less than this are beyond what openpilot can steer here at any
+                                 # reasonable speed (low-speed corners need more wheel than the torque limit allows,
+                                 # whatever the speed): left to the model and the driver
+CURVE_MIN_EGO_MPH = 22.0         # below this the model handles curves on its own
 CURVE_ENGAGE = 0.3              # m/s^2 of needed slowing before it engages...
 CURVE_RELEASE = 0.1             # ...and below which it lets go (small needs never block accelerating out of a turn)
 CURVE_JERK_IN = 1.0              # m/s^3: how fast the slowdown may build
@@ -218,10 +221,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
   def curve_steer_decel(self, model, v_ego, roll):
     """Local change (v4.3): deceleration (m/s^2, >= 0) needed to reach each point of the model's path within
     CURVE_LOOKAHEAD_STEER_S at a speed whose lateral accel stays within CURVE_STEER_LIMIT for that speed (roll
-    included), faded in
-    over CURVE_SLOW_FADE_MPH and capped at CURVE_SLOW_MAX."""
-    fade = float(np.interp(v_ego * CV.MS_TO_MPH, CURVE_SLOW_FADE_MPH, [0.0, 1.0]))
-    if fade == 0.0:
+    included), capped at CURVE_SLOW_MAX. Only curves whose safe speed is at least CURVE_MIN_SAFE_MPH count (tighter
+    corners are left to the model and the driver), and nothing below CURVE_MIN_EGO_MPH. No fade with the current
+    speed: once a curve counts, it keeps braking down to that curve's safe speed."""
+    if v_ego * CV.MS_TO_MPH < CURVE_MIN_EGO_MPH:
       return 0.0
     pos, vel, yaw = model.position, model.velocity, model.orientationRate
     n = min(len(pos.x), len(pos.t), len(vel.x), len(yaw.z))
@@ -237,11 +240,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         limit = float(np.interp(v_safe * CV.MS_TO_MPH, CURVE_STEER_LIMIT_MPH, CURVE_STEER_LIMIT))
         limit = max(limit + 9.81 * roll * float(np.sign(kappa)), 0.5)  # banking helps or hurts
         v_safe = (limit / abs(kappa)) ** 0.5
-      if v_ego <= v_safe:
+      if v_ego <= v_safe or v_safe * CV.MS_TO_MPH < CURVE_MIN_SAFE_MPH:
         continue
       dist = max(pos.x[i] - v_ego * CURVE_REACTION_S, 1.0)
       need = max(need, (v_ego ** 2 - v_safe ** 2) / (2.0 * dist))
-    return min(need * fade, CURVE_SLOW_MAX)
+    return min(need, CURVE_SLOW_MAX)
 
   def curve_steer_ceiling(self, model, v_ego, roll, prev_accel):
     """Local change (v4.3): accel ceiling from curve_steer_decel(), starting from the current accel and moving
