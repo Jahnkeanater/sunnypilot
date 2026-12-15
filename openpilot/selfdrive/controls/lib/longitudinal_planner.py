@@ -18,7 +18,6 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.cereal import custom  # local change (v4.5)
-import openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller as scc_vision  # local change (v4.5)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -43,15 +42,8 @@ PLAN_SLOWDOWN_MS = [-2.0, -0.8]  # m/s the model's plan (avg speed over its hori
                                  # no push below the first, full push above the second
 PLAN_FILTER_S = 0.3          # s: smooths 1-3 frame blips in the plan (as AccelBoost does)
 
-# Local change (v4.5): braking for curves is left to the model and Smart Cruise Control - Vision (SCC-V), which is
-# left as stock at highway speeds. See tune_scc_vision() and scc_vision_cruise_decel_min().
-SCCV_TUNE_FADE_MPH = [45., 55.]       # SCC-V's sooner-start settings below apply up to 45 mph, stock from 55 mph
-SCCV_ENTER_LAT_ACCEL = 1.0            # predicted lateral accel (m/s^2) that starts SCC-V's curve slowdown (stock 1.3)...
-SCCV_ABORT_LAT_ACCEL = 0.8            # ...and below which it is called off again (stock 1.1)
-SCCV_ENTER_DECEL_BP = [1.0, 2.5]      # SCC-V's approach slowdown (stock values -0.2..-1.0) over this range (stock 1.3-3.0)
-SCCV_DECEL_PRED_BP = [2.0, 2.8]       # predicted lateral accel of the curve SCC-V is slowing for...
-SCCV_DECEL_MIN = [-0.5, -1.0]         # ...and how hard cruise may slow for it (stock limit A_CRUISE_MIN = -0.5)
-SCCV_DECEL_FADE_MPH = [55., 65.]      # the extra braking fades back to stock over this speed range
+# Local change (v4.6): braking for curves is left to the model and Smart Cruise Control - Vision (SCC-V), which runs
+# exactly as stock (v4.5's SCC-V tuning was removed: its extra braking slowed curves more than wanted).
 E2E_BRAKE_ENTER = -0.30      # m/s^2: the model, even with the push added, still slows the car: it is slowing for
 E2E_BRAKE_EXIT = -0.05       # something (no push) until model + push eases past E2E_BRAKE_EXIT...
 E2E_BRAKE_HARD = -0.40       # m/s^2: ...and the model braking this hard always counts, whatever the push
@@ -64,37 +56,20 @@ CURVE_ACCEL_MAX = 0.2        # m/s^2: the most cruise may accelerate in a curve
 SMOOTH_HANDOVER_MPH = 30.0   # above this, cruise takes over from a lead's accel (jerk-limited), not a jump
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
   target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
-  target_accel = np.clip(target_accel, a_min, ACCEL_MAX)  # local change (v4.5): a_min, see scc_vision_cruise_decel_min()
+  target_accel = np.clip(target_accel, A_CRUISE_MIN, ACCEL_MAX)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
   return target_accel
 
 
-# Local change (v4.5): SCC-V's stock settings, read from its module so the stock values are always the current ones
-SCCV_STOCK = dict(enter=scc_vision._ENTERING_PRED_LAT_ACC_TH, abort=scc_vision._ABORT_ENTERING_PRED_LAT_ACC_TH,
-                  bp=list(scc_vision._ENTERING_SMOOTH_DECEL_BP))
-
-
-def tune_scc_vision(v_ego):
-  """Local change (v4.5): set SCC-V's curve-slowdown start settings for the current speed: the sooner-start values up
-  to SCCV_TUNE_FADE_MPH[0], its stock values from SCCV_TUNE_FADE_MPH[1] (highway speeds unchanged), blended between.
-  SCC-V reads these module settings each time it runs."""
-  w = float(np.interp(v_ego * CV.MS_TO_MPH, SCCV_TUNE_FADE_MPH, [1.0, 0.0]))
-  scc_vision._ENTERING_PRED_LAT_ACC_TH = SCCV_STOCK["enter"] + w * (SCCV_ENTER_LAT_ACCEL - SCCV_STOCK["enter"])
-  scc_vision._ABORT_ENTERING_PRED_LAT_ACC_TH = SCCV_STOCK["abort"] + w * (SCCV_ABORT_LAT_ACCEL - SCCV_STOCK["abort"])
-  scc_vision._ENTERING_SMOOTH_DECEL_BP = [b + w * (t - b) for b, t in zip(SCCV_STOCK["bp"], SCCV_ENTER_DECEL_BP)]
-  return w
-
-
-def scc_vision_cruise_decel_min(v_ego, max_pred_lat_acc):
-  """Local change (v4.5): how hard cruise may slow while SCC-V sets the target speed: the stock A_CRUISE_MIN, going to
-  SCCV_DECEL_MIN[1] as the curve SCC-V predicts gets sharper (SCCV_DECEL_PRED_BP), back to stock at highway speeds
-  (SCCV_DECEL_FADE_MPH)."""
-  extra = float(np.interp(max_pred_lat_acc, SCCV_DECEL_PRED_BP, SCCV_DECEL_MIN)) - A_CRUISE_MIN
-  return A_CRUISE_MIN + extra * float(np.interp(v_ego * CV.MS_TO_MPH, SCCV_DECEL_FADE_MPH, [1.0, 0.0]))
+# Local change (v4.6), see the follow handover in LongitudinalPlanner.update()
+def follow_handover_cruise_start(a_cruise, output_accel):
+  """Cruise's starting point while a lead car is in control: no higher than the current accel (so cruise doesn't jump
+  up when it takes over), but never below zero, so it never adds braking of its own."""
+  return min(a_cruise, max(output_accel, 0.0))
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
@@ -155,7 +130,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
-    tune_scc_vision(v_ego)  # local change (v4.5): SCC-V starts a bit sooner below 45 mph, stock from 55 mph
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
@@ -186,11 +160,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    # Local change (v4.5): while SCC-V is the one lowering the target speed for a sharp curve, cruise may slow harder than
-    # the stock limit (see scc_vision_cruise_decel_min())
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt)
+    # Local change (v4.5): SCC-V is shaping speed for a curve (our in-curve cap below then stays out of its way)
     scc_vision_active = bool(self.scc.vision.is_active) and self.source == custom.LongitudinalPlanSP.LongitudinalPlanSource.sccVision
-    a_cruise_min = scc_vision_cruise_decel_min(v_ego, self.scc.vision.max_pred_lat_acc) if scc_vision_active else A_CRUISE_MIN
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, a_min=a_cruise_min)
     # Local change (hold set speed, v4): from CRUISE_CAP_MPH up cap cruise acceleration by how far below the set speed
     # we are (almost nothing in a curve). The speed nudge for the model is added further down.
     md_action = sm['modelV2'].action
@@ -220,12 +192,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
-    # Local change: while following a lead (MPC in control), keep cruise's starting point at the current accel, so
-    # when cruise takes over it ramps up at its jerk limit instead of jumping. (Not for the model: its handover is
-    # already gradual via the speed nudge, and clamping here would hold cruise down while the model drives.)
+    # Local change: while following a lead (MPC in control), keep cruise from starting above the current accel, so when
+    # cruise takes over it ramps up at its jerk limit instead of jumping. v4.6: never below zero, so this can't add
+    # braking (it used to pull cruise down to the lead's hard braking and hold it there after the lead eased off).
     if v_ego * CV.MS_TO_MPH > SMOOTH_HANDOVER_MPH and self.mpc.source not in (LongitudinalPlanSource.cruise,
                                                                                LongitudinalPlanSource.e2e):
-      self.a_cruise = min(self.a_cruise, float(self.output_a_target))
+      self.a_cruise = follow_handover_cruise_start(self.a_cruise, float(self.output_a_target))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
