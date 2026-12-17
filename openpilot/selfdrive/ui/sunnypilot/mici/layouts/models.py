@@ -99,8 +99,11 @@ class ModelsLayoutMici(NavScroller):
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
+    self.speed_nudge_toggle = BigParamControl(tr("speed nudge (alpha)"), "SpeedNudge",
+                                              description=tr("Adds a gentle push toward your set speed on top of the model's own acceleration when the road ahead is clear, and holds speed instead when the model eases off. Stays out of the way of lead cars, curves and stops. Requires openpilot longitudinal control."))
+
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
-                       self.blendful_toggle]
+                       self.blendful_toggle, self.speed_nudge_toggle]
     self._scroller.add_widgets(self.main_items)
 
   @property
@@ -213,6 +216,7 @@ class ModelsLayoutMici(NavScroller):
   def show_event(self):
     super().show_event()
     self.blendful_toggle.refresh()
+    self.speed_nudge_toggle.refresh()
 
   def _update_state(self):
     super()._update_state()
@@ -229,6 +233,14 @@ class ModelsLayoutMici(NavScroller):
     else:
       self.blendful_toggle.set_checked(False)
       self.blendful_toggle.set_enabled(False)
+    speed_nudge_allowed = ui_state.has_longitudinal_control
+    self.speed_nudge_toggle.set_enabled(speed_nudge_allowed)
+    if not speed_nudge_allowed:
+      self.speed_nudge_toggle.set_checked(False)
+    speed_nudge_value = "" if speed_nudge_allowed else tr("openpilot longitudinal only")
+    if self.speed_nudge_toggle.value != speed_nudge_value:
+      self.speed_nudge_toggle.set_value(speed_nudge_value)
+
     blendful_value = "" if blendful_allowed else tr("custom model only")
     if self.blendful_toggle.value != blendful_value:
       self.blendful_toggle.set_value(blendful_value)

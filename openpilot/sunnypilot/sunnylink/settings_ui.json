@@ -973,6 +973,26 @@
               ]
             },
             {
+              "key": "SmartCruiseControlVisionFullBraking",
+              "widget": "toggle",
+              "title": "Vision: Full Curve Braking",
+              "description": "Let Vision brake for a sharp curve ahead at its own planned rate, up to 1.0 m/s\u00b2, instead of 0.5 m/s\u00b2. When Vision starts slowing is unchanged.",
+              "visibility": [
+                {
+                  "type": "param",
+                  "key": "SmartCruiseControlVision",
+                  "equals": true
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "capability",
+                  "field": "has_longitudinal_control",
+                  "equals": true
+                }
+              ]
+            },
+            {
               "key": "SmartCruiseControlMap",
               "widget": "toggle",
               "title": "Map",
@@ -2020,7 +2040,7 @@
         {
           "id": "model_behavior",
           "title": "Model Behavior",
-          "description": "Lane desire, Blendful lane centering, and lead-vehicle awareness tuning",
+          "description": "Lane desire, Blendful lane centering, Speed Nudge, and lead-vehicle awareness tuning",
           "items": [
             {
               "key": "Blendful",
@@ -2031,6 +2051,19 @@
                 {
                   "type": "capability",
                   "field": "custom_model_active",
+                  "equals": true
+                }
+              ]
+            },
+            {
+              "key": "SpeedNudge",
+              "widget": "toggle",
+              "title": "Speed Nudge (Alpha)",
+              "description": "Adds a gentle push toward your set speed on top of the model's own acceleration when the road ahead is clear, and holds speed instead when the model eases off. Stays out of the way of lead cars, curves and stops. Requires openpilot longitudinal control.",
+              "enablement": [
+                {
+                  "type": "capability",
+                  "field": "has_longitudinal_control",
                   "equals": true
                 }
               ]

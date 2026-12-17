@@ -106,13 +106,16 @@ class ModelsLayout(Widget):
                              " Yields around obstacles. Not available with the Default model.")
     self.blendful_toggle = toggle_item_sp(tr("Blendful (Alpha)"), self._blendful_desc, param="Blendful")
 
+    self._speed_nudge_desc = tr("Adds a gentle push toward your set speed on top of the model's own acceleration when the road ahead is clear, and holds speed instead when the model eases off. Stays out of the way of lead cars, curves and stops. Requires openpilot longitudinal control.")
+    self.speed_nudge_toggle = toggle_item_sp(tr("Speed Nudge (Alpha)"), self._speed_nudge_desc, param="SpeedNudge")
+
     self.camera_offset = option_item_sp(tr("Adjust Camera Offset"), "CameraOffset", -35, 35,
                                         tr("Virtually shift camera's perspective to move model's center to Left(+ values) or Right (- values)"),
                                         1, None, True, "", style.BUTTON_ACTION_WIDTH, None, True,
                                         lambda v: f"{v / 100:.2f} m")
 
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item, self.refresh_item, self.clear_cache_item,
-                  self.blendful_toggle, self.lane_turn_desire_toggle, self.lane_turn_value_control, self.lagd_toggle, self.delay_control,
+                  self.blendful_toggle, self.speed_nudge_toggle, self.lane_turn_desire_toggle, self.lane_turn_value_control, self.lagd_toggle, self.delay_control,
                   self.camera_offset]
 
   def _update_lagd_description(self, lagd_toggle: bool):
@@ -345,6 +348,11 @@ class ModelsLayout(Widget):
     if self.blendful_toggle.description != blendful_desc:
       self.blendful_toggle.set_description(blendful_desc)
       self.blendful_toggle.show_description(not blendful_allowed)
+
+    speed_nudge_allowed = ui_state.has_longitudinal_control
+    self.speed_nudge_toggle.action_item.set_enabled(speed_nudge_allowed)
+    if not speed_nudge_allowed:
+      self.speed_nudge_toggle.action_item.set_state(False)
 
     self.delay_control.set_visible(not live_delay and advanced_controls)
     new_step = int(round(100 / CV.MPH_TO_KPH)) if ui_state.is_metric else 100

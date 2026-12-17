@@ -18,6 +18,8 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.cereal import custom  # local change (v4.5)
+from openpilot.common.params import Params  # local change: planner toggles
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -106,6 +108,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._trust = 0.0
     self._plan_ahead = None  # local change: filtered plan slowdown signal, see speed_nudge()
     self.nudge = 0.0
+    # Local change: toggles for the planner changes. With both off the planner behaves exactly as stock.
+    self._toggle_params = Params()
+    self._toggle_frame = 0
+    self.read_toggles()
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -113,6 +119,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
+    if self._toggle_frame % int(PARAMS_UPDATE_PERIOD / self.dt) == 0:  # local change: re-read the planner toggles
+      self.read_toggles()
+    self._toggle_frame += 1
 
     v_ego = sm['carState'].vEgo
     personality = sm['selfdriveState'].personality
@@ -182,13 +191,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # Local change (v4.5): SCC-V is shaping speed for a curve (our in-curve cap below then stays out of its way)
     scc_vision_active = bool(self.scc.vision.is_active) and self.source == custom.LongitudinalPlanSP.LongitudinalPlanSource.sccVision
     # Local change (v4.7): let SCC-V brake for a sharp curve ahead at its own target (see scc_vision_cruise_min)
-    a_cruise_min = scc_vision_cruise_min(a_cruise_min, scc_vision_active, self.scc.vision.output_a_target)
+    a_cruise_min = scc_vision_cruise_min(a_cruise_min, scc_vision_active and self.sccv_full_braking_on, self.scc.vision.output_a_target)
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt, a_cruise_min)
     # Local change (hold set speed, v4): from CRUISE_CAP_MPH up cap cruise acceleration by how far below the set speed
     # we are (almost nothing in a curve). The speed nudge for the model is added further down.
     md_action = sm['modelV2'].action
     in_curve = self.predicted_lat_accel(sm['modelV2'], v_ego) > CURVE_LAT_ACCEL
-    if v_ego * CV.MS_TO_MPH > CRUISE_CAP_MPH:
+    if self.speed_nudge_on and v_ego * CV.MS_TO_MPH > CRUISE_CAP_MPH:
       a_max = float(np.interp((v_cruise - v_ego) * CV.MS_TO_MPH, HW_GAP_MPH, HW_ACCEL_MAX))
       if in_curve and not scc_vision_active:  # local change (v4.5): SCC-V shapes speed in its curves, incl. regaining it
         a_max = min(a_max, CURVE_ACCEL_MAX)
@@ -206,9 +215,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     lead_gap_s = lead.dRel / max(v_ego, 1.0) if lead.present else float('inf')
     pos = sm['modelV2'].position
     plan_ahead = pos.x[-1] / pos.t[-1] - max(v_ego, 1.0) if len(pos.x) and len(pos.t) and pos.t[-1] > 0 else 0.0
-    output_a_target_e2e += self.speed_nudge(v_ego, v_cruise, output_a_target_e2e, md_action.desiredAcceleration,
-                                            md_action.shouldStop, in_curve, lead_gap_s, plan_ahead,
-                                            allowed=not sm['controlsState'].forceDecel)
+    if self.speed_nudge_on:
+      output_a_target_e2e += self.speed_nudge(v_ego, v_cruise, output_a_target_e2e, md_action.desiredAcceleration,
+                                              md_action.shouldStop, in_curve, lead_gap_s, plan_ahead,
+                                              allowed=not sm['controlsState'].forceDecel)
+    else:  # toggle off: no push, and it starts over when turned back on
+      self._e2e_braking = False
+      self._trust = self.nudge = 0.0
+      self._plan_ahead = self._model_f = None
     candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
@@ -217,11 +231,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # Local change: while following a lead (MPC in control), keep cruise from starting above the current accel, so when
     # cruise takes over it ramps up at its jerk limit instead of jumping. v4.6: never below zero, so this can't add
     # braking (it used to pull cruise down to the lead's hard braking and hold it there after the lead eased off).
-    if v_ego * CV.MS_TO_MPH > SMOOTH_HANDOVER_MPH and self.mpc.source not in (LongitudinalPlanSource.cruise,
+    if self.speed_nudge_on and v_ego * CV.MS_TO_MPH > SMOOTH_HANDOVER_MPH and self.mpc.source not in (LongitudinalPlanSource.cruise,
                                                                                LongitudinalPlanSource.e2e):
       self.a_cruise = follow_handover_cruise_start(self.a_cruise, float(self.output_a_target))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+  def read_toggles(self):
+    """Local change: SpeedNudge (Settings > Models) turns on the speed nudge, the cruise caps and the follow handover;
+    SmartCruiseControlVisionFullBraking (Settings > Cruise) lets SCC-V brake at its own target for sharp curves."""
+    self.speed_nudge_on = self._toggle_params.get_bool("SpeedNudge")
+    self.sccv_full_braking_on = self._toggle_params.get_bool("SmartCruiseControlVisionFullBraking")
 
   def predicted_lat_accel(self, model, v_ego):
     """Local change: largest lateral acceleration the model's path predicts within CURVE_LOOKAHEAD_S."""

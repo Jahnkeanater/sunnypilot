@@ -9,7 +9,7 @@ description: Driving model behavior and camera calibration
 sections:
 - id: model_behavior
   title: Model Behavior
-  description: Lane desire, Blendful lane centering, and lead-vehicle awareness tuning
+  description: Lane desire, Blendful lane centering, Speed Nudge, and lead-vehicle awareness tuning
   items:
   - key: Blendful
     widget: toggle
@@ -17,6 +17,14 @@ sections:
     description: Adds a gentle nudge toward lane center on top of the model's own steering, stronger when lane lines are clear. Yields around obstacles. Not available with the Default model.
     enablement:
       - $ref: '#/macros/custom_model'
+  - key: SpeedNudge
+    widget: toggle
+    title: Speed Nudge (Alpha)
+    description: Adds a gentle push toward your set speed on top of the model's own acceleration when the road ahead
+      is clear, and holds speed instead when the model eases off. Stays out of the way of lead cars, curves and stops.
+      Requires openpilot longitudinal control.
+    enablement:
+      - $ref: '#/macros/longitudinal'
   - key: LaneTurnDesire
     widget: toggle
     title: Use Lane Turn Desires
