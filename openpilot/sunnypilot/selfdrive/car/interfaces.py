@@ -83,7 +83,6 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
     cloudlog.warning("openpilot Longitudinal Control and ICBM not available, cleaning up params")
     params.remove("CustomAccIncrementsEnabled")
     params.remove("SmartCruiseControlVision")
-    params.remove("SmartCruiseControlVisionFullBraking")
     params.remove("SmartCruiseControlMap")
 
   set_speed_limit_assist_availability(CP, CP_SP, params)

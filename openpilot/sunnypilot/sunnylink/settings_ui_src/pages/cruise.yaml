@@ -232,19 +232,6 @@ sections:
       - type: capability
         field: has_icbm
         equals: true
-  - key: SmartCruiseControlVisionFullBraking
-    widget: toggle
-    title: 'Vision: Full Curve Braking'
-    description: Let Vision brake for a sharp curve ahead at its own planned rate, up to 1.0 m/s², instead of 0.5 m/s².
-      When Vision starts slowing is unchanged.
-    visibility:
-    - type: param
-      key: SmartCruiseControlVision
-      equals: true
-    enablement:
-    - type: capability
-      field: has_longitudinal_control
-      equals: true
   - key: SmartCruiseControlMap
     widget: toggle
     title: Map

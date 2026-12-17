@@ -52,12 +52,6 @@ class CruiseLayout(Widget):
       description=tr("Use vision path predictions to estimate the appropriate speed to drive through turns ahead."),
       param="SmartCruiseControlVision")
 
-    self.scc_v_full_braking_toggle = toggle_item_sp(
-      title=tr("Smart Cruise Control - Vision: Full Curve Braking"),
-      description=tr("Let Vision brake for a sharp curve ahead at its own planned rate, up to 1.0 m/s², instead of 0.5 m/s². " +
-                     "When Vision starts slowing is unchanged."),
-      param="SmartCruiseControlVisionFullBraking")
-
     self.scc_m_toggle = toggle_item_sp(
       title=tr("Smart Cruise Control - Map"),
       description=tr("Use map data to estimate the appropriate speed to drive through turns ahead."),
@@ -91,7 +85,6 @@ class CruiseLayout(Widget):
     items = [
       self.icbm_toggle,
       self.scc_v_toggle,
-      self.scc_v_full_braking_toggle,
       self.scc_m_toggle,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
@@ -146,24 +139,19 @@ class CruiseLayout(Widget):
       if has_long or has_icbm:
         self.custom_acc_toggle.action_item.set_enabled(((has_long and not ui_state.CP.pcmCruise) or has_icbm) and ui_state.is_offroad())
         self.scc_v_toggle.action_item.set_enabled(True)
-        self.scc_v_full_braking_toggle.action_item.set_enabled(has_long)
         self.scc_m_toggle.action_item.set_enabled(True)
       else:
         ui_state.params.remove("CustomAccIncrementsEnabled")
         ui_state.params.remove("SmartCruiseControlVision")
-        ui_state.params.remove("SmartCruiseControlVisionFullBraking")
         ui_state.params.remove("SmartCruiseControlMap")
         self.custom_acc_toggle.action_item.set_enabled(False)
         self.scc_v_toggle.action_item.set_enabled(False)
-        self.scc_v_full_braking_toggle.action_item.set_enabled(False)
         self.scc_m_toggle.action_item.set_enabled(False)
 
     else:
       has_icbm = has_long = False
       self.icbm_toggle.action_item.set_enabled(False)
       self.icbm_toggle.set_description(tr(ONROAD_ONLY_DESCRIPTION))
-
-    self.scc_v_full_braking_toggle.set_visible(ui_state.params.get_bool("SmartCruiseControlVision"))
 
     show_custom_acc_desc = False
 
