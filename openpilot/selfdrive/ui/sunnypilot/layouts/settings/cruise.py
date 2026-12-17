@@ -54,7 +54,8 @@ class CruiseLayout(Widget):
 
     self.scc_v_full_braking_toggle = toggle_item_sp(
       title=tr("Smart Cruise Control - Vision: Full Curve Braking"),
-      description=tr("Let Vision brake for a sharp curve ahead at its own planned rate, up to 1.0 m/s², instead of 0.5 m/s². When Vision starts slowing is unchanged."),
+      description=tr("Let Vision brake for a sharp curve ahead at its own planned rate, up to 1.0 m/s², instead of 0.5 m/s². " +
+                     "When Vision starts slowing is unchanged."),
       param="SmartCruiseControlVisionFullBraking")
 
     self.scc_m_toggle = toggle_item_sp(

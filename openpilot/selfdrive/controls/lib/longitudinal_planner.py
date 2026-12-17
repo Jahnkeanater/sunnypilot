@@ -248,7 +248,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     yaw, t = model.orientationRate.z, model.orientationRate.t
     if len(yaw) == 0 or len(t) != len(yaw):
       return 0.0
-    return v_ego * max((abs(y) for y, tt in zip(yaw, t) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
+    return v_ego * max((abs(y) for y, tt in zip(yaw, t, strict=True) if tt <= CURVE_LOOKAHEAD_S), default=0.0)
 
   def speed_nudge(self, v_ego, v_cruise, e2e_accel, model_accel, model_should_stop, in_curve, lead_gap_s, plan_ahead=0.0,
                   allowed=True):

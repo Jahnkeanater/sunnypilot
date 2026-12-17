@@ -100,7 +100,10 @@ class ModelsLayoutMici(NavScroller):
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
     self.speed_nudge_toggle = BigParamControl(tr("speed nudge (alpha)"), "SpeedNudge",
-                                              description=tr("Adds a gentle push toward your set speed on top of the model's own acceleration when the road ahead is clear, and holds speed instead when the model eases off. Stays out of the way of lead cars, curves and stops. Requires openpilot longitudinal control."))
+                                              description=tr("Adds a gentle push toward your set speed on top of the model's own " +
+                                                             "acceleration when the road ahead is clear, and holds speed instead when the " +
+                                                             "model eases off. Stays out of the way of lead cars, curves and stops. " +
+                                                             "Requires openpilot longitudinal control."))
 
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
                        self.blendful_toggle, self.speed_nudge_toggle]
